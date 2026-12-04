@@ -60,9 +60,11 @@ class SupplierEvaluator
         $priceGroups = array_merge($this->biddingPriceGroups($teamId, $periodStart, $now), $this->purchaseCostGroups($teamId, $periodStart, $now));
         $biddingOrders = $this->biddingOrders($deliveries->pluck('purchase_order_id')->filter()->unique()->all());
 
+        // One pass over the deliveries instead of one per supplier.
+        $bySupplier = $deliveries->groupBy('supplier_id');
         $results = [];
         foreach ($suppliers as $s) {
-            $mine = $deliveries->where('supplier_id', $s->id);
+            $mine = $bySupplier->get($s->id, new Collection);
             $results[$s->id] = $this->evaluate($s, $mine, $priceGroups, $biddingOrders, $periodStart, $now);
         }
 
@@ -137,8 +139,11 @@ class SupplierEvaluator
     private function deliveryCriterion(Collection $deliveries, float $weight, array $biddingOrders = []): array
     {
         $split = config('evaluation.supplier.delivery_split');
+        // Days are compared as Y-m-d strings: reading the date casts row by row is slow on a year of deliveries.
+        $delivered = fn ($d) => self::rawDay($d, 'delivery_date');
+        $isOnTime = fn ($d) => $delivered($d) <= $d->promised_delivery_date->toDateString();
         $timed = $deliveries->filter(fn ($d) => $d->promised_delivery_date !== null);
-        $onTime = $timed->filter(fn ($d) => $d->delivery_date->lte($d->promised_delivery_date));
+        $onTime = $timed->filter($isOnTime);
 
         // Quantity fulfillment per purchase order, from inspected deliveries (accepted units, capped at the ordered quantity).
         $byPo = $deliveries->filter(fn ($d) => $d->purchase_order_id && $d->inspection_valid)->groupBy('purchase_order_id');
@@ -156,7 +161,7 @@ class SupplierEvaluator
         // Lead time: days from the order being sent (its order date when not recorded) to the delivery.
         // Informational (delivery-speed flags); it is not part of the score.
         $leads = $deliveries->filter(fn ($d) => $d->purchase_order_id && $d->po_start)
-            ->map(fn ($d) => (int) $d->po_start->copy()->startOfDay()->diffInDays($d->delivery_date->copy()->startOfDay(), false))
+            ->map(fn ($d) => self::daysBetween($d->po_start->toDateString(), $delivered($d)))
             ->filter(fn ($days) => $days >= 0);
 
         $base = [
@@ -175,13 +180,13 @@ class SupplierEvaluator
                     'delivery_number' => $d->delivery_number,
                     'po_number' => $d->po_number,
                     'promised' => $d->promised_delivery_date->toDateString(),
-                    'delivered' => $d->delivery_date->toDateString(),
-                    'on_time' => $d->delivery_date->lte($d->promised_delivery_date),
+                    'delivered' => $delivered($d),
+                    'on_time' => $isOnTime($d),
                     // For an order awarded from bidding: the lead time the supplier quoted, against the days it actually took.
                     'bidding' => $biddingOrders[$d->purchase_order_id]['reference'] ?? null,
                     'quoted_lead_days' => $biddingOrders[$d->purchase_order_id]['quoted_lead_days'] ?? null,
                     'actual_lead_days' => isset($biddingOrders[$d->purchase_order_id]) && $d->po_start
-                        ? (int) $d->po_start->startOfDay()->diffInDays($d->delivery_date->startOfDay(), false)
+                        ? self::daysBetween($d->po_start->toDateString(), $delivered($d))
                         : null,
                 ])->values()->all(),
                 'purchase_orders' => $poRows,
@@ -267,7 +272,7 @@ class SupplierEvaluator
                 'rejected' => $rej,
                 'records' => $inspected->map(fn ($d) => [
                     'delivery_number' => $d->delivery_number,
-                    'inspected_on' => $d->inspected_on?->toDateString(),
+                    'inspected_on' => self::rawDay($d, 'inspected_on'),
                     'result' => $d->inspection_result,
                     'accepted' => (int) $d->accepted_quantity,
                     'rejected' => (int) $d->rejected_quantity,
@@ -308,7 +313,10 @@ class SupplierEvaluator
      */
     public function deliveries(int $teamId, Carbon $from, Carbon $to): Collection
     {
-        return Delivery::query()
+        // The day `to` falls on, in the zone the date casts use: an inspection dated that day or earlier is within the range.
+        $toDay = $to->copy()->setTimezone(date_default_timezone_get())->toDateString();
+
+        $deliveries = Delivery::query()
             ->leftJoin('purchase_orders', function ($j) {
                 $j->on('purchase_orders.id', '=', 'deliveries.purchase_order_id')->whereNull('purchase_orders.deleted_at');
             })
@@ -332,12 +340,17 @@ class SupplierEvaluator
                 'purchase_orders.item_sku as po_sku',
                 'purchase_orders.description as po_description',
             ])
-            ->each(function ($d) use ($to) {
-                $d->inspection_valid = $d->inspection_result !== null && $d->inspected_on !== null
-                    && $d->inspected_on->lte($to) && $d->inspected_on->gte($d->delivery_date)
-                    && $d->accepted_quantity !== null && $d->rejected_quantity !== null
-                    && $d->accepted_quantity >= 0 && $d->rejected_quantity >= 0
-                    && $d->accepted_quantity + $d->rejected_quantity === $d->quantity;
+            ->each(function ($d) use ($toDay) {
+                // From the raw column values (date casts are slow row by row); the same checks as on the cast values.
+                $raw = $d->getAttributes();
+                $inspectedOn = self::rawDay($d, 'inspected_on');
+                $int = fn (string $key) => $raw[$key] === null ? null : (int) $raw[$key];
+                [$accepted, $rejected] = [$int('accepted_quantity'), $int('rejected_quantity')];
+                $d->inspection_valid = $raw['inspection_result'] !== null && $inspectedOn !== null
+                    && $inspectedOn <= $toDay && $inspectedOn >= self::rawDay($d, 'delivery_date')
+                    && $accepted !== null && $rejected !== null
+                    && $accepted >= 0 && $rejected >= 0
+                    && $accepted + $rejected === $int('quantity');
                 $d->supplier_id = $d->supplier_id ?: $d->po_supplier_id;
                 // Lead time counts from the day the order was sent to the supplier (the order date when that is not recorded).
                 $d->po_start = $d->po_sent_at ? Carbon::parse($d->po_sent_at) : ($d->po_date ? Carbon::parse($d->po_date) : null);
@@ -345,9 +358,42 @@ class SupplierEvaluator
                 if (! $d->purchase_order_id) {
                     $d->promised_delivery_date = null;
                 }
-            })
-            ->unique(fn ($d) => ($d->purchase_order_id ?: 'none').'|'.mb_strtolower(trim($d->delivery_number)))
+            });
+
+        return self::firstPerKey($deliveries, fn ($d) => ($d->purchase_order_id ?: 'none').'|'.mb_strtolower(trim($d->delivery_number)))
             ->values();
+    }
+
+    /**
+     * The first item for each key, in order: Collection::unique() for keys that are never numeric
+     * strings, without its quadratic search (a year of deliveries has thousands of keys).
+     */
+    private static function firstPerKey(Collection $items, callable $key): Collection
+    {
+        $seen = [];
+
+        return $items->filter(function ($item) use (&$seen, $key) {
+            $k = $key($item);
+            if (isset($seen[$k])) {
+                return false;
+            }
+
+            return $seen[$k] = true;
+        });
+    }
+
+    /** The Y-m-d day of a raw DATE/DATETIME attribute (what its date cast's toDateString() gives), or null. */
+    private static function rawDay(Delivery $d, string $key): ?string
+    {
+        $value = $d->getAttributes()[$key] ?? null;
+
+        return $value === null ? null : substr((string) $value, 0, 10);
+    }
+
+    /** Whole days from one Y-m-d day to another (negative when earlier), as diffInDays between their starts of day in UTC. */
+    private static function daysBetween(string $from, string $to): int
+    {
+        return intdiv(strtotime($to.' 00:00:00 UTC') - strtotime($from.' 00:00:00 UTC'), 86400);
     }
 
     /**
@@ -381,13 +427,15 @@ class SupplierEvaluator
             ->whereNull('suppliers.deleted_at')
             ->whereBetween('deliveries.delivery_date', [$from->toDateString(), $to->toDateString()])
             ->orderBy('deliveries.delivery_date')->orderBy('deliveries.id')
+            // Plain rows: only raw values are read below, and a year of receipts is thousands of rows.
+            ->toBase()
             ->get([
                 'deliveries.purchase_order_id', 'deliveries.delivery_number', 'deliveries.delivery_date', 'deliveries.accepted_quantity',
                 'purchase_orders.po_number', 'purchase_orders.unit_cost', 'purchase_orders.unit_of_measure', 'suppliers.id as supplier_id', 'purchase_orders.product_id',
                 'suppliers.name as supplier_name', 'products.name as product_name', 'products.sku as product_sku',
-            ])
-            // The same delivery recorded twice counts once (as in the delivery criterion).
-            ->unique(fn ($d) => $d->purchase_order_id.'|'.mb_strtolower(trim((string) $d->delivery_number)));
+            ]);
+        // The same delivery recorded twice counts once (as in the delivery criterion).
+        $rows = self::firstPerKey($rows, fn ($d) => $d->purchase_order_id.'|'.mb_strtolower(trim((string) $d->delivery_number)));
 
         $groups = [];
         foreach ($rows as $r) {

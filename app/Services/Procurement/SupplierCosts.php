@@ -32,31 +32,43 @@ class SupplierCosts
             'source' => $source, 'reference' => $ref, 'date' => $date ? substr((string) $date, 0, 10) : null,
         ];
 
-        $purchases = collect();
+        // Most recent purchase first; on the same day a received delivery beats the order (then the
+        // order the rows are read in). These tables hold every purchase ever recorded, so they are
+        // read as plain rows (no models) and reduced in one pass to the best record of each pair.
+        $winners = [];
+        $position = 0;
+        $consider = function (array $candidate, int $rank) use (&$winners, &$position) {
+            $key = $candidate['product_id'].':'.$candidate['supplier_id'];
+            $position++;
+            $current = $winners[$key] ?? null;
+            if ($current === null || ($candidate['date'] <=> $current['row']['date']) > 0
+                || ($candidate['date'] === $current['row']['date'] && $rank < $current['rank'])) {
+                $winners[$key] = ['row' => $candidate, 'rank' => $rank, 'position' => $position];
+            }
+        };
+
         SupplierProductCost::where('supplier_product_costs.team_id', $teamId)->whereNotNull('supplier_product_costs.supplier_id')
             ->when($productIds !== null, fn ($q) => $q->whereIn('supplier_product_costs.product_id', $productIds))
             ->leftJoin('deliveries', 'deliveries.id', '=', 'supplier_product_costs.delivery_id')
             ->orderByDesc('supplier_product_costs.recorded_on')->orderByDesc('supplier_product_costs.id')
+            ->toBase()
             ->get(['supplier_product_costs.product_id', 'supplier_product_costs.supplier_id', 'unit_cost', 'recorded_on', 'deliveries.delivery_number'])
-            ->each(function ($c) use ($purchases, $row) {
-                $purchases->push($row($c->product_id, $c->supplier_id, $c->unit_cost, 'delivery', $c->delivery_number, $c->recorded_on));
-            });
+            ->each(fn ($c) => $consider($row($c->product_id, $c->supplier_id, $c->unit_cost, 'delivery', $c->delivery_number, $c->recorded_on), 0));
         PurchaseOrder::where('team_id', $teamId)->whereNotNull('product_id')->whereNotNull('supplier_id')->whereNotNull('unit_cost')
             ->where('status', '!=', PurchaseOrder::CANCELLED)->tap($scope)
             ->orderByDesc('po_date')->orderByDesc('id')
+            ->toBase()
             ->get(['product_id', 'supplier_id', 'unit_cost', 'po_date', 'po_number'])
-            ->each(function ($po) use ($purchases, $row) {
-                $purchases->push($row($po->product_id, $po->supplier_id, $po->unit_cost, 'purchase_order', $po->po_number, $po->po_date));
-            });
+            ->each(fn ($po) => $consider($row($po->product_id, $po->supplier_id, $po->unit_cost, 'purchase_order', $po->po_number, $po->po_date), 1));
 
-        // Most recent purchase first; on the same day a received delivery beats the order.
-        $best = $purchases->sortBy([['date', 'desc'], fn ($a, $b) => ($a['source'] === 'delivery' ? 0 : 1) <=> ($b['source'] === 'delivery' ? 0 : 1)])
-            ->unique(fn ($c) => $c['product_id'].':'.$c['supplier_id'])
-            ->keyBy(fn ($c) => $c['product_id'].':'.$c['supplier_id']);
+        // Pairs listed newest purchase first (as above).
+        uasort($winners, fn ($a, $b) => [$b['row']['date'], $a['rank'], $a['position']] <=> [$a['row']['date'], $b['rank'], $b['position']]);
+        $best = collect(array_map(fn ($winner) => $winner['row'], $winners));
 
         SupplierQuote::where('team_id', $teamId)->whereNotNull('verified_at')->whereNotNull('product_id')->whereNotNull('supplier_id')
             ->where(fn ($q) => $q->whereNull('currency')->orWhere('currency', 'USD'))->tap($scope)
             ->orderByDesc('quoted_on')->orderByDesc('id')
+            ->toBase()
             ->get(['product_id', 'supplier_id', 'unit_price', 'quoted_on', 'reference'])
             ->each(function ($q) use ($best, $row) {
                 $best->put($q->product_id.':'.$q->supplier_id, $best->get($q->product_id.':'.$q->supplier_id)
@@ -65,6 +77,7 @@ class SupplierCosts
 
         Product::where('team_id', $teamId)->whereNotNull('supplier_id')->where('cost_price', '>', 0)
             ->when($productIds !== null, fn ($q) => $q->whereIn('id', $productIds))
+            ->toBase()
             ->get(['id', 'supplier_id', 'cost_price'])
             ->each(function ($p) use ($best, $row) {
                 $best->put($p->id.':'.$p->supplier_id, $best->get($p->id.':'.$p->supplier_id)

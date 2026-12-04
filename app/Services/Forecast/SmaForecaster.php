@@ -339,7 +339,11 @@ class SmaForecaster
             ? $q->where($productColumn, $productId)
             : ($category !== 'All' && $category !== '' ? $q->whereHas('product', fn ($p) => $p->where('category', $category)) : $q);
 
-        $records = $this->records($teamId, $from->copy()->startOfDay(), $to->copy()->endOfDay()->min(now()), $scope);
+        // Monthly totals aggregated in SQL (a range can span every record since 2020); only the newest
+        // records are read one by one, for the "Source records" list.
+        $recordsFrom = $from->copy()->startOfDay();
+        $recordsTo = $to->copy()->endOfDay()->min(now());
+        $records = $this->records($teamId, $recordsFrom, $recordsTo, $scope);
         $ids = Product::where('team_id', $teamId)->when($productId, fn ($q) => $q->whereKey($productId))
             ->when(! $productId && $category !== 'All' && $category !== '', fn ($q) => $q->where('category', $category))->pluck('id')->all();
         // Same end as the records above: the whole last day (to now), not its first moment.
@@ -371,8 +375,6 @@ class SmaForecaster
             ];
         }
 
-        usort($records, fn ($a, $b) => strcmp($b['date'], $a['date']));
-
         return [
             'labels' => array_map(fn ($d) => $d->format('M Y'), $periods),
             'months' => array_map(fn ($d) => $d->format('Y-m'), $periods),
@@ -381,9 +383,61 @@ class SmaForecaster
             'hasData' => $firstHistory !== null,
             'accuracy' => $this->accuracy($periods, $historical, $forecast, $to),
             'steps' => $steps,
-            'sourceRecords' => array_slice($records, 0, 200),
-            'sourceRecordCount' => count($records),
+            'sourceRecords' => $this->latestRecords($teamId, $recordsFrom, $recordsTo, $scope, 200),
+            'sourceRecordCount' => array_sum(array_column($records, 'source_count')),
         ];
+    }
+
+    /**
+     * The newest source records in the range, newest day first (on the same day stock movements
+     * before sales order items), shaped like records(). Reads at most $limit rows of each kind.
+     *
+     * @return list<array{source: string, product_id: int|null, date: string, reference: string|null, units: int, counted: bool, linked: bool}>
+     */
+    private function latestRecords(int $teamId, Carbon $from, Carbon $to, callable $scope, int $limit): array
+    {
+        $movements = StockMovement::where('team_id', $teamId)
+            ->whereIn('type', self::DEMAND_MOVEMENT_TYPES)
+            ->whereBetween('movement_date', [$from, $to]);
+        $scope($movements, 'product_id');
+        $rows = $movements->orderByDesc('movement_date')->orderByDesc('id')->limit($limit)
+            ->get(['id', 'product_id', 'type', 'quantity', 'movement_date', 'reference_number', 'sale_id'])
+            ->map(fn ($m) => [
+                'source' => 'Stock movement ('.$m->type.')',
+                'product_id' => $m->product_id,
+                'date' => Carbon::parse($m->movement_date)->toDateString(),
+                'reference' => $m->reference_number ?: "Movement #{$m->id}",
+                'units' => abs((int) $m->quantity),
+                'counted' => $m->sale_id === null,
+                'linked' => false,
+            ])->all();
+
+        $sales = SaleItem::query()
+            ->join('sales', 'sales.id', '=', 'sale_items.sale_id')
+            ->whereNull('sales.deleted_at')
+            ->where('sales.team_id', $teamId)
+            ->whereIn('sales.status', SalesOrderStatus::countedInSales())
+            ->whereBetween('sales.sale_date', [$from, $to]);
+        $scope($sales, 'sale_items.product_id');
+        $sales->selectRaw('EXISTS (SELECT 1 FROM stock_movements sm WHERE sm.sale_id = sales.id AND sm.product_id = sale_items.product_id AND sm.team_id = sales.team_id) as linked')
+            ->addSelect(['sale_items.product_id', 'sale_items.quantity', 'sale_items.cancelled_quantity', 'sales.sale_date', 'sales.order_number', 'sales.id as sale_id'])
+            ->orderByDesc('sales.sale_date')->orderByDesc('sale_items.id')->limit($limit);
+        foreach ($sales->get() as $s) {
+            $rows[] = [
+                'source' => 'Sales Order item',
+                'product_id' => $s->product_id,
+                'date' => Carbon::parse($s->sale_date)->toDateString(),
+                'reference' => $s->order_number ?: "Sale #{$s->sale_id}",
+                'units' => max(0, (int) $s->quantity - (int) $s->cancelled_quantity),
+                'counted' => true,
+                'linked' => (bool) $s->linked,
+            ];
+        }
+
+        // usort is stable: on the same day the movements stay ahead of the sales items.
+        usort($rows, fn ($a, $b) => strcmp($b['date'], $a['date']));
+
+        return array_slice($rows, 0, $limit);
     }
 
     /**
@@ -405,7 +459,7 @@ class SmaForecaster
         $lastComplete = $targetMonth->copy()->subDay()->endOfDay();
         $earliest = $windowStart->copy()->min($movementStart)->min($maxWindowStart);
 
-        $records = $this->records($teamId, $earliest, $lastComplete, fn (Builder $q, string $col) => $q->whereIn($col, $productIds), aggregate: true);
+        $records = $this->records($teamId, $earliest, $lastComplete, fn (Builder $q, string $col) => $q->whereIn($col, $productIds));
         $everHad = $this->productsWithAnyDemand($teamId, $productIds, $lastComplete);
 
         $byProduct = [];
@@ -602,7 +656,7 @@ class SmaForecaster
         $eligibleProductIds = $activeScopedIds ?: $allScopedIds;
         $eligibleProductCount = count($eligibleProductIds);
 
-        $records = $this->records($teamId, $queryFrom, $queryTo, $scope, aggregate: true);
+        $records = $this->records($teamId, $queryFrom, $queryTo, $scope);
         $monthlyDemand = $this->monthlyProductDemand($records);
         $salesTransactionsByMonth = $this->monthlySalesTransactions($teamId, $queryFrom, $queryTo, $category, $productId);
 
@@ -889,15 +943,12 @@ class SmaForecaster
             });
         }
 
-        $sales = $query->select(['sales.id', 'sales.sale_date'])->distinct()->get();
+        // Counted per month in SQL: a long range holds tens of thousands of orders.
+        $month = ForecastPeriod::Monthly->sql('sales.sale_date', $query->getConnection()->getDriverName());
 
-        $counts = [];
-        foreach ($sales as $sale) {
-            $ym = Carbon::parse($sale->sale_date)->format('Y-m');
-            $counts[$ym] = ($counts[$ym] ?? 0) + 1;
-        }
-
-        return $counts;
+        return $query->selectRaw("$month as period_start, COUNT(DISTINCT sales.id) as total")->groupByRaw($month)->toBase()->get()
+            ->mapWithKeys(fn ($row) => [substr((string) $row->period_start, 0, 7) => (int) $row->total])
+            ->all();
     }
 
     private function earliestEligibleSaleDate(int $teamId, CarbonInterface $asOf, string $category = 'All', ?int $productId = null): ?string
@@ -1012,34 +1063,23 @@ class SmaForecaster
     }
 
     /**
-     * Every source record in the range, so each forecast can be traced back.
+     * The source records in the range aggregated per product and month (stock movements split by
+     * whether they belong to a sale, sales order items by whether they are linked to a movement).
+     * 'date' is the month's first day; 'source_count' is how many records each row sums.
      *
-     * @return list<array{source: string, product_id: int|null, date: string, reference: string|null, units: int}>
+     * @return list<array{source: string, product_id: int|null, date: string, reference: null, units: int, counted: bool, linked: bool, source_count: int}>
      */
-    private function records(int $teamId, Carbon $from, Carbon $to, callable $scope, bool $aggregate = false): array
+    private function records(int $teamId, Carbon $from, Carbon $to, callable $scope): array
     {
         $movements = StockMovement::where('team_id', $teamId)
             ->whereIn('type', self::DEMAND_MOVEMENT_TYPES)
             ->whereBetween('movement_date', [$from, $to]);
         $scope($movements, 'product_id');
 
-        if ($aggregate) {
-            $sql = ForecastPeriod::Monthly->sql('movement_date', $movements->getConnection()->getDriverName());
-            $rows = $movements->selectRaw("product_id, $sql as period_start, CASE WHEN sale_id IS NULL THEN 1 ELSE 0 END as counted, SUM(ABS(quantity)) as units, COUNT(*) as source_count")
-                ->groupBy('product_id', 'counted')->groupByRaw($sql)->get()
-                ->map(fn ($m) => ['source' => 'Stock movement', 'product_id' => $m->product_id, 'date' => $m->period_start, 'reference' => null, 'units' => (int) $m->units, 'counted' => (bool) $m->counted, 'linked' => false, 'source_count' => (int) $m->source_count])->all();
-        } else {
-            $rows = $movements->get(['id', 'product_id', 'type', 'quantity', 'movement_date', 'reference_number', 'sale_id'])
-                ->map(fn ($m) => [
-                    'source' => 'Stock movement ('.$m->type.')',
-                    'product_id' => $m->product_id,
-                    'date' => Carbon::parse($m->movement_date)->toDateString(),
-                    'reference' => $m->reference_number ?: "Movement #{$m->id}",
-                    'units' => abs((int) $m->quantity),
-                    'counted' => $m->sale_id === null,
-                    'linked' => false,
-                ])->all();
-        }
+        $sql = ForecastPeriod::Monthly->sql('movement_date', $movements->getConnection()->getDriverName());
+        $rows = $movements->selectRaw("product_id, $sql as period_start, CASE WHEN sale_id IS NULL THEN 1 ELSE 0 END as counted, SUM(ABS(quantity)) as units, COUNT(*) as source_count")
+            ->groupBy('product_id', 'counted')->groupByRaw($sql)->get()
+            ->map(fn ($m) => ['source' => 'Stock movement', 'product_id' => $m->product_id, 'date' => $m->period_start, 'reference' => null, 'units' => (int) $m->units, 'counted' => (bool) $m->counted, 'linked' => false, 'source_count' => (int) $m->source_count])->all();
 
         $sales = SaleItem::query()
             ->join('sales', 'sales.id', '=', 'sale_items.sale_id')
@@ -1049,27 +1089,12 @@ class SmaForecaster
             ->whereBetween('sales.sale_date', [$from, $to]);
         $scope($sales, 'sale_items.product_id');
 
-        $sales->selectRaw('EXISTS (SELECT 1 FROM stock_movements sm WHERE sm.sale_id = sales.id AND sm.product_id = sale_items.product_id AND sm.team_id = sales.team_id) as linked');
-        if ($aggregate) {
-            $sql = ForecastPeriod::Monthly->sql('sales.sale_date', $sales->getConnection()->getDriverName());
-            $sales->selectRaw("sale_items.product_id, $sql as period_start, SUM(CASE WHEN sale_items.quantity > COALESCE(sale_items.cancelled_quantity, 0) THEN sale_items.quantity - COALESCE(sale_items.cancelled_quantity, 0) ELSE 0 END) as units, COUNT(*) as source_count")
-                ->groupBy('sale_items.product_id', 'linked')->groupByRaw($sql);
-            foreach ($sales->get() as $s) {
-                $rows[] = ['source' => 'Sales Order item', 'product_id' => $s->product_id, 'date' => $s->period_start, 'reference' => null, 'units' => (int) $s->units, 'counted' => true, 'linked' => (bool) $s->linked, 'source_count' => (int) $s->source_count];
-            }
-
-            return $rows;
-        }
-        foreach ($sales->addSelect(['sale_items.product_id', 'sale_items.quantity', 'sale_items.cancelled_quantity', 'sales.sale_date', 'sales.order_number', 'sales.id as sale_id'])->get() as $s) {
-            $rows[] = [
-                'source' => 'Sales Order item',
-                'product_id' => $s->product_id,
-                'date' => Carbon::parse($s->sale_date)->toDateString(),
-                'reference' => $s->order_number ?: "Sale #{$s->sale_id}",
-                'units' => max(0, (int) $s->quantity - (int) $s->cancelled_quantity),
-                'counted' => true,
-                'linked' => (bool) $s->linked,
-            ];
+        $sql = ForecastPeriod::Monthly->sql('sales.sale_date', $sales->getConnection()->getDriverName());
+        $sales->selectRaw('EXISTS (SELECT 1 FROM stock_movements sm WHERE sm.sale_id = sales.id AND sm.product_id = sale_items.product_id AND sm.team_id = sales.team_id) as linked')
+            ->selectRaw("sale_items.product_id, $sql as period_start, SUM(CASE WHEN sale_items.quantity > COALESCE(sale_items.cancelled_quantity, 0) THEN sale_items.quantity - COALESCE(sale_items.cancelled_quantity, 0) ELSE 0 END) as units, COUNT(*) as source_count")
+            ->groupBy('sale_items.product_id', 'linked')->groupByRaw($sql);
+        foreach ($sales->get() as $s) {
+            $rows[] = ['source' => 'Sales Order item', 'product_id' => $s->product_id, 'date' => $s->period_start, 'reference' => null, 'units' => (int) $s->units, 'counted' => true, 'linked' => (bool) $s->linked, 'source_count' => (int) $s->source_count];
         }
 
         return $rows;
@@ -1119,27 +1144,44 @@ class SmaForecaster
     /** Earliest recorded demand or opening inventory, bounded by the evaluation date. */
     private function productsWithAnyDemand(int $teamId, array $productIds, CarbonInterface $asOf): array
     {
+        // A product's earliest record counts when it is dated on or before asOf (compared as the
+        // query binding would be); a later earliest record means it had none by then.
+        $bound = Carbon::instance($asOf)->format('Y-m-d H:i:s');
+        $wanted = array_flip($productIds);
         $first = [];
-        $add = function ($rows) use (&$first) {
+        foreach ($this->firstDemandDates($teamId) as $rows) {
             foreach ($rows as $id => $date) {
+                if (! isset($wanted[$id]) || $date > $bound) {
+                    continue;
+                }
                 $date = Carbon::parse($date)->toDateString();
                 if ($id && (! isset($first[(int) $id]) || $date < $first[(int) $id])) {
                     $first[(int) $id] = $date;
                 }
             }
-        };
-
-        $add(StockMovement::where('team_id', $teamId)->whereIn('type', [...self::DEMAND_MOVEMENT_TYPES, 'stock_in'])
-            ->where('movement_date', '<=', $asOf)
-            ->whereIn('product_id', $productIds)->groupBy('product_id')
-            ->selectRaw('product_id, MIN(movement_date) as first_date')->pluck('first_date', 'product_id'));
-        $add(SaleItem::query()->join('sales', 'sales.id', '=', 'sale_items.sale_id')
-            ->whereNull('sales.deleted_at')->where('sales.team_id', $teamId)
-            ->whereIn('sales.status', SalesOrderStatus::countedInSales())
-            ->where('sales.sale_date', '<=', $asOf)
-            ->whereIn('sale_items.product_id', $productIds)->groupBy('sale_items.product_id')
-            ->selectRaw('sale_items.product_id as pid, MIN(sales.sale_date) as first_date')->pluck('first_date', 'pid'));
+        }
 
         return $first;
+    }
+
+    /**
+     * Every product's earliest demand or opening-stock movement and earliest counted sale (raw
+     * datetimes) for the team. The forecasts ask for these several times per page, so they are read
+     * once and cached until the team's records change (see CalculationCache).
+     *
+     * @return array{movements: array<int, string>, sales: array<int, string>}
+     */
+    private function firstDemandDates(int $teamId): array
+    {
+        return CalculationCache::remember($teamId, 'first-demand-dates', [], fn () => [
+            'movements' => StockMovement::where('team_id', $teamId)->whereIn('type', [...self::DEMAND_MOVEMENT_TYPES, 'stock_in'])
+                ->whereNotNull('product_id')->groupBy('product_id')
+                ->selectRaw('product_id, MIN(movement_date) as first_date')->pluck('first_date', 'product_id')->all(),
+            'sales' => SaleItem::query()->join('sales', 'sales.id', '=', 'sale_items.sale_id')
+                ->whereNull('sales.deleted_at')->where('sales.team_id', $teamId)
+                ->whereIn('sales.status', SalesOrderStatus::countedInSales())
+                ->whereNotNull('sale_items.product_id')->groupBy('sale_items.product_id')
+                ->selectRaw('sale_items.product_id as pid, MIN(sales.sale_date) as first_date')->pluck('first_date', 'pid')->all(),
+        ]);
     }
 }

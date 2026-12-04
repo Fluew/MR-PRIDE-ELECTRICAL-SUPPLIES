@@ -17,6 +17,7 @@ use App\Services\Forecast\SmaForecaster;
 use App\Services\Inventory\ProductPrioritizer;
 use App\Services\Reports\ReportTableExporter;
 use App\Services\Suppliers\SupplierEvaluator;
+use App\Support\CalculationCache;
 use App\Support\Csv;
 use App\Support\DateNormalizer;
 use Carbon\Carbon;
@@ -38,6 +39,9 @@ class ReportController extends Controller
     {
         $team = $request->user()->currentTeam;
         abort_if(! $team, 403, 'No active team selected.');
+        // Analytics over every sale, quotation and delivery: the first load after records change
+        // recalculates them, which can pass 30 seconds on a busy machine.
+        @set_time_limit(120);
 
         // Date range filtering
         $datePreset = $request->input('date_preset', 'all_time');
@@ -297,22 +301,25 @@ class ReportController extends Controller
             ->toArray();
 
         // Top Selling Products from SaleItem
-        // A join (not whereHas): same rows, without a correlated subquery per sale line.
-        $topSellingItems = SaleItem::join('sales', 'sales.id', '=', 'sale_items.sale_id')
-            ->where('sales.team_id', $team->id)->whereNull('sales.deleted_at')
-            ->whereIn('sales.status', SalesOrderStatus::countedInSales())
-            ->when($fromDate, fn ($q) => $q->where('sales.sale_date', '>=', $fromDate)->where('sales.sale_date', '<=', $toDate))
-            ->selectRaw('sale_items.product_name, sale_items.sku, SUM(sale_items.quantity) as total_qty, SUM(sale_items.subtotal) as total_amount')
-            ->groupBy('sale_items.product_name', 'sale_items.sku')
-            ->orderByDesc('total_qty')
-            ->limit(7)
-            ->get()
-            ->map(fn ($item) => [
-                'name' => $item->product_name,
-                'sku' => $item->sku,
-                'quantity' => (int) $item->total_qty,
-                'amount' => (float) $item->total_amount,
-            ]);
+        // A join (not whereHas): same rows, without a correlated subquery per sale line. It sums every
+        // sale line of the range, so it is cached until the team's sales change (see CalculationCache).
+        $topSellingItems = CalculationCache::remember($team->id, 'report-top-selling', [$fromDate?->toDateTimeString(), $toDate->toDateTimeString()],
+            fn () => SaleItem::join('sales', 'sales.id', '=', 'sale_items.sale_id')
+                ->where('sales.team_id', $team->id)->whereNull('sales.deleted_at')
+                ->whereIn('sales.status', SalesOrderStatus::countedInSales())
+                ->when($fromDate, fn ($q) => $q->where('sales.sale_date', '>=', $fromDate)->where('sales.sale_date', '<=', $toDate))
+                ->selectRaw('sale_items.product_name, sale_items.sku, SUM(sale_items.quantity) as total_qty, SUM(sale_items.subtotal) as total_amount')
+                ->groupBy('sale_items.product_name', 'sale_items.sku')
+                ->orderByDesc('total_qty')
+                ->limit(7)
+                ->get()
+                ->map(fn ($item) => [
+                    'name' => $item->product_name,
+                    'sku' => $item->sku,
+                    'quantity' => (int) $item->total_qty,
+                    'amount' => (float) $item->total_amount,
+                ])
+                ->all());
 
         // Conversion calculation
         $conversionRate = $quotationsCount > 0 ? round(($convertedQuotationsCount / $quotationsCount) * 100, 1) : 0.0;
@@ -730,21 +737,26 @@ class ReportController extends Controller
 
         $exportType = $request->input('type', 'sales'); // 'sales', 'quotations', or 'both'
 
+        // A team has tens of thousands of quotations and sales: only the exported columns are read,
+        // as plain rows one at a time while streaming (loading them all as models ran out of memory,
+        // and casting each row took most of the request time). The values are formatted as the
+        // model casts would: the dates are DATE / DATETIME columns, the amounts DECIMAL(12,2).
         if ($exportType === 'quotations') {
             $fileName = 'quotations_report_'.date('Y-m-d').'.csv';
-            $quotes = Quotation::where('team_id', $team->id)->latest('quotation_date')->get();
+            $quotes = Quotation::where('team_id', $team->id)->latest('quotation_date')
+                ->select(['quotation_number', 'client_name', 'quotation_date', 'valid_until', 'subtotal', 'tax_amount', 'grand_total', 'status', 'converted_to_sale_id']);
 
             return $this->streamCsv($fileName, ['Quotation Number', 'Client Name', 'Date', 'Valid Until', 'Subtotal (PHP)', 'Tax (PHP)', 'Grand Total (PHP)', 'Status', 'Converted to Sale'], function ($file) use ($quotes) {
-                foreach ($quotes as $q) {
+                foreach ($quotes->toBase()->cursor() as $q) {
                     Csv::put($file, [
                         $q->quotation_number,
                         $q->client_name,
-                        $q->quotation_date?->format('Y-m-d') ?? 'N/A',
-                        $q->valid_until?->format('Y-m-d') ?? 'N/A',
-                        number_format($q->subtotal, 2),
-                        number_format($q->tax_amount, 2),
-                        number_format($q->grand_total, 2),
-                        $q->status?->label() ?? '',
+                        $q->quotation_date === null ? 'N/A' : substr($q->quotation_date, 0, 10),
+                        $q->valid_until === null ? 'N/A' : substr($q->valid_until, 0, 10),
+                        number_format((float) $q->subtotal, 2),
+                        number_format((float) $q->tax_amount, 2),
+                        number_format((float) $q->grand_total, 2),
+                        $q->status === null ? '' : QuotationStatus::from($q->status)->label(),
                         $q->converted_to_sale_id ? 'Yes' : 'No',
                     ]);
                 }
@@ -752,19 +764,20 @@ class ReportController extends Controller
         }
 
         $fileName = 'sales_report_'.date('Y-m-d').'.csv';
-        $sales = Sale::where('team_id', $team->id)->latest('sale_date')->get();
+        $sales = Sale::where('team_id', $team->id)->latest('sale_date')
+            ->select(['invoice_number', 'client_name', 'sale_date', 'subtotal', 'tax_amount', 'grand_total', 'payment_method', 'status']);
 
         return $this->streamCsv($fileName, ['Invoice Number', 'Client Name', 'Sale Date', 'Subtotal (PHP)', 'Tax (PHP)', 'Grand Total (PHP)', 'Payment Method', 'Status'], function ($file) use ($sales) {
-            foreach ($sales as $s) {
+            foreach ($sales->toBase()->cursor() as $s) {
                 Csv::put($file, [
                     $s->invoice_number,
                     $s->client_name,
-                    $s->sale_date?->format('Y-m-d H:i') ?? 'N/A',
-                    number_format($s->subtotal, 2),
-                    number_format($s->tax_amount, 2),
-                    number_format($s->grand_total, 2),
+                    $s->sale_date === null ? 'N/A' : substr($s->sale_date, 0, 16),
+                    number_format((float) $s->subtotal, 2),
+                    number_format((float) $s->tax_amount, 2),
+                    number_format((float) $s->grand_total, 2),
                     $s->payment_method ?? 'Cash',
-                    $s->status?->label(),
+                    $s->status === null ? null : SalesOrderStatus::from($s->status)->label(),
                 ]);
             }
         });
@@ -805,12 +818,12 @@ class ReportController extends Controller
 
         $fileName = 'procurement_report_'.date('Y-m-d').'.csv';
         $requests = PurchaseRequest::where('team_id', $team->id)
-            ->with(['product:id,name,sku', 'supplier:id,name', 'requestedBy:id,name'])
-            ->latest('id')
-            ->get();
+            ->with(['product:id,name,sku', 'supplier:id,name', 'requestedBy:id,name']);
 
         return $this->streamCsv($fileName, ['Request Number', 'Product SKU', 'Product Name', 'Supplier', 'Quantity', 'Estimated Cost (PHP)', 'Requested By', 'Status', 'Date'], function ($file) use ($requests) {
-            foreach ($requests as $r) {
+            // Newest first, 1000 at a time with their product, supplier and requester (bounded memory).
+            foreach ($requests->lazyByIdDesc(1000) as $r) {
+                $raw = $r->getAttributes();
                 Csv::put($file, [
                     $r->request_number,
                     $r->product?->sku ?? 'N/A',
@@ -820,7 +833,8 @@ class ReportController extends Controller
                     number_format($r->estimated_cost, 2),
                     $r->requestedBy?->name ?? 'N/A',
                     $r->status,
-                    $r->requested_at?->format('Y-m-d') ?? $r->created_at->format('Y-m-d'),
+                    // The day of the request (DATETIME), else of the record; read raw, as the date casts are slow row by row.
+                    substr((string) ($raw['requested_at'] ?? $raw['created_at']), 0, 10),
                 ]);
             }
         });

@@ -24,6 +24,10 @@ class ForecastController extends Controller
      */
     public function index(Request $request): Response
     {
+        // Forecasts over every sale and stock movement: the first load after records change
+        // recalculates them, which can pass 30 seconds on a busy machine.
+        @set_time_limit(120);
+
         // Changing the Top 5 period reloads only that panel: the SMA forecast is not recalculated.
         if ($request->header('X-Inertia-Partial-Component') === 'Forecast/Index'
             && $request->header('X-Inertia-Partial-Data') === 'topPerformers') {

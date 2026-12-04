@@ -21,6 +21,10 @@ class DashboardController extends Controller
 {
     public function __invoke(Request $request): Response
     {
+        // The demand chart and supplier ranking read every sale, movement and delivery: the first load
+        // after records change recalculates them, which can pass 30 seconds on a busy machine.
+        @set_time_limit(120);
+
         $user = $request->user();
         $email = strtolower($user->email);
 

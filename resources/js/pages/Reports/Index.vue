@@ -1345,7 +1345,7 @@ const moneyHorizontalBarOptions = computed(() => ({
 
                 <button type="button" @click="activeTab = 'low-stock'" class="analytics-stat text-left hover:bg-gray-50 transition-colors">
                     <div class="text-xs text-gray-500">Low stock</div>
-                    <div :class="metrics.lowStockCount > 0 ? 'text-amber-600' : 'text-gray-900'" class="mt-2 text-2xl font-semibold tracking-tight tabular-nums">{{ metrics.lowStockCount }} items</div>
+                    <div :class="inventoryAnalytics.statusDistribution.low_stock > 0 ? 'text-amber-600' : 'text-gray-900'" class="mt-2 text-2xl font-semibold tracking-tight tabular-nums">{{ inventoryAnalytics.statusDistribution.low_stock }} items</div>
                     <div class="mt-1 text-xs" :class="metrics.outOfStockCount > 0 ? 'text-rose-600' : 'text-gray-500'">{{ metrics.outOfStockCount }} out of stock</div>
                 </button>
 
